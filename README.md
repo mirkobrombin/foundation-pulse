@@ -15,8 +15,9 @@ over a Unix socket from the `linux` package.
 `PULSE_COOKIE` or `~/.config/pulse/cookie` (zeros when there is none) and names the application.
 The client speaks protocol version 32 and refuses servers older than 13.
 
-`Play` opens a stream on the default sink. The server asks for samples with `Request` events, the
-first one right after `Play`; write no more than they add up to, or the server drops the rest.
+`Play` opens a stream on the sink `PULSE_SINK` names, or on the default one. The server asks for
+samples with `Request` events, the first one right after `Play`; write no more than they add up
+to, or the server drops the rest.
 `Poll` reads what the server sent without waiting; watch `Descriptor()` with a poller to call it
 when something arrives. Samples are signed 16-bit little-endian, channels interleaved.
 

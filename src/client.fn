@@ -381,15 +381,16 @@ struct Client {
         self.descriptor
     }
 
-    // Opens a stream that plays to the default sink, aiming at
-    // `latency` bytes of buffered samples. The first `Request` event of
-    // the stream says how much the server wants right away.
+    // Opens a stream that plays to the sink `PULSE_SINK` names, or to the
+    // default one, aiming at `latency` bytes of buffered samples. The
+    // first `Request` event of the stream says how much the server wants
+    // right away.
     fn Play(&self, spec Spec, name String, latency u32) Result<Stream, Error> {
         var tags = self.begin(3)
         tags.spec(spec)
         tags.channelMap(spec.Channels)
         tags.u32(noIndex())
-        tags.null()
+        sinkTag(&tags)
         tags.u32(noIndex())
         tags.flag(false)
         tags.u32(latency)
@@ -397,34 +398,11 @@ struct Client {
         tags.u32(noIndex())
         tags.u32(0)
         tags.volume(spec.Channels, 65536)
-        if self.Version >= 12 {
-            var flag u32 = 0
-            while flag < 7 {
-                tags.flag(false)
-                flag += 1
-            }
-        }
+        olderFlags(&tags, self.Version)
         tags.flag(false)
         tags.flag(true)
         tags.properties([propertyOf("media.name", name)])
-        if self.Version >= 14 {
-            tags.flag(false)
-            tags.flag(false)
-        }
-        if self.Version >= 15 {
-            tags.flag(false)
-            tags.flag(false)
-            tags.flag(false)
-        }
-        if self.Version >= 17 {
-            tags.flag(false)
-        }
-        if self.Version >= 18 {
-            tags.flag(false)
-        }
-        if self.Version >= 21 {
-            tags.u8(0)
-        }
+        newerFlags(&tags, self.Version)
         const replied = self.call($tags) else error {
             return .Err(error)
         }
@@ -467,6 +445,51 @@ struct Client {
 struct packet {
     channel u32
     payload own bytes.Bytes
+}
+
+// Names the sink `PULSE_SINK` asks for, or leaves it to the server.
+fn sinkTag(&tags tagWriter) void {
+    const sink = envText("PULSE_SINK")
+    if sink == "" {
+        tags.null()
+        return
+    }
+    tags.textTag(sink)
+}
+
+// Turns off what protocol 12 lets a stream ask for: no remapping or
+// remixing, fixed format, rate and channels, no moving, variable rate.
+fn olderFlags(&tags tagWriter, version u32) void {
+    if version < 12 return
+    var flag u32 = 0
+    while flag < 7 {
+        tags.flag(false)
+        flag += 1
+    }
+}
+
+// Leaves at their defaults what protocols 14 to 21 added: volume and
+// mute not set, no early requests, suspend behaviour, relative volume,
+// passthrough, and no format list beyond the sample spec.
+fn newerFlags(&tags tagWriter, version u32) void {
+    if version >= 14 {
+        tags.flag(false)
+        tags.flag(false)
+    }
+    if version >= 15 {
+        tags.flag(false)
+        tags.flag(false)
+        tags.flag(false)
+    }
+    if version >= 17 {
+        tags.flag(false)
+    }
+    if version >= 18 {
+        tags.flag(false)
+    }
+    if version >= 21 {
+        tags.u8(0)
+    }
 }
 
 fn joinBytes(
