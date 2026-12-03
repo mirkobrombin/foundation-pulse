@@ -1,0 +1,596 @@
+package pulse
+
+import linux
+import std.bytes
+import std.collections
+import std.env
+import std.fs
+import std.text
+
+// Tells why talking to the sound server failed.
+enum Error {
+    // The socket could not be reached.
+    Unreachable
+    // The server closed the connection.
+    Closed
+    // A message could not be written or read whole.
+    Broken
+    // The server refused a request; `Client.Problem` holds its code.
+    Refused
+    // The server speaks a protocol older than version 13.
+    Unsupported
+    // No answer came in time.
+    TimedOut
+    // The system failed on the socket.
+    Failed
+}
+
+// Says in words what went wrong.
+fn Describe(error Error) String {
+    match error {
+        Unreachable: "cannot reach the sound server"
+        Closed: "the sound server closed the connection"
+        Broken: "broken sound server message"
+        Refused: "the sound server refused the request"
+        Unsupported: "the sound server protocol is too old"
+        TimedOut: "the sound server did not answer in time"
+        Failed: "the sound server socket failed"
+    }
+}
+
+// What the server tells about a stream between replies.
+enum EventKind {
+    // The server wants `Bytes` more bytes of samples.
+    Request
+    // The stream ran out of samples and plays silence.
+    Underflow
+    // More samples came than the stream holds.
+    Overflow
+    // The server ended the stream.
+    Killed
+}
+
+// Something the server said about a stream.
+struct Event {
+    // Says what happened.
+    Kind EventKind
+    // Names the stream, as `Stream.Channel` does.
+    Channel u32
+    // Holds how many bytes a `Request` asks for, and 0 otherwise.
+    Bytes u64
+}
+
+fn eventOf(kind EventKind, channel u32, size u64) Event {
+    Event { Kind = kind Channel = channel Bytes = size }
+}
+
+fn propertyOf(key String, value String) Property {
+    Property { Key = text.Copy(key) Value = text.Copy(value) }
+}
+
+// A playback stream: samples written to its channel go to a sink.
+struct Stream {
+    // Names the stream in what the client and the server send.
+    Channel u32
+    // Identifies the stream among the server's sink inputs.
+    Index u32
+}
+
+fn controlChannel() u32 {
+    4294967295
+}
+
+fn noIndex() u32 {
+    4294967295
+}
+
+fn protocolVersion() u32 {
+    32
+}
+
+// Finds the socket of the session's sound server, from `PULSE_SERVER`
+// when it names a local socket and otherwise from `XDG_RUNTIME_DIR`.
+fn SessionSocket() String {
+    const server = envText("PULSE_SERVER")
+    if text.StartsWith(server, "unix:") {
+        const path = text.Slice(server, 5, u64.From(len(server))) else {
+            return ""
+        }
+        return path
+    }
+    if text.StartsWith(server, "/") return server
+    envText("XDG_RUNTIME_DIR") + "/pulse/native"
+}
+
+fn envText(name String) String {
+    match env.Get(name) {
+        Ok(found): match found {
+            Some(value): text.Copy(value)
+            None: ""
+        }
+        Err(error): ""
+    }
+}
+
+// The cookie the server may ask for: `PULSE_COOKIE`, then the usual
+// file, then zeros, which servers that do not check accept.
+fn cookie() own bytes.Bytes {
+    var path = envText("PULSE_COOKIE")
+    if path == "" {
+        path = envText("HOME") + "/.config/pulse/cookie"
+    }
+    match fs.ReadBytesSync(path, 256) {
+        Ok(found): {
+            const size = found.Len() else {
+                return zeros(256)
+            }
+            if size == 256 return found
+        }
+        Err(error): {}
+    }
+    zeros(256)
+}
+
+fn zeros(count u64) own bytes.Bytes {
+    var tags = newTags()
+    var index u64 = 0
+    while index < count {
+        tags.byte(0)
+        index += 1
+    }
+    const made = tags.finish() else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+// A connection to a sound server that speaks the PulseAudio native
+// protocol, such as PulseAudio itself or pipewire-pulse.
+struct Client {
+    descriptor i32
+    poller own linux.Poller
+    pending own bytes.Bytes
+    events own collections.Queue<Event>
+    nextTag u32
+    waitMilliseconds u64
+    // Holds the protocol version both sides speak.
+    Version u32
+    // Holds the error code of the last refused request.
+    Problem u32
+
+    fn begin(&self, command u32) own tagWriter {
+        var tags = newTags()
+        tags.u32(command)
+        tags.u32(self.nextTag)
+        tags
+    }
+
+    fn send(&self, channel u32, payload bytes.Bytes) Result<void, Error> {
+        const size = payload.Len() else {
+            return .Err(.Broken)
+        }
+        var header = newTags()
+        header.big32(size)
+        header.big32(u64.From(channel))
+        header.big32(0)
+        header.big32(0)
+        header.big32(0)
+        const head = header.finish() else error {
+            return .Err(error)
+        }
+        writeAll(self.descriptor, head) else error {
+            return .Err(error)
+        }
+        writeAll(self.descriptor, payload)
+    }
+
+    // Sends a request and waits for its reply, keeping the events that
+    // come before it for `Poll`.
+    fn call(&self, $tags own tagWriter) Result<own tagReader, Error> {
+        const wanted = self.nextTag
+        self.nextTag += 1
+        var built = tags
+        const payload = built.finish() else error {
+            return .Err(error)
+        }
+        self.send(controlChannel(), payload) else error {
+            return .Err(error)
+        }
+        const started = linux.MonotonicMicroseconds()
+        while true {
+            const found = self.handlePending(wanted) else error {
+                return .Err(error)
+            }
+            match found {
+                Some(args): {
+                    return .Ok(args)
+                }
+                None: {}
+            }
+            const spent = (linux.MonotonicMicroseconds() - started) / 1000
+            if spent >= self.waitMilliseconds return .Err(.TimedOut)
+            const left = i64.From(self.waitMilliseconds - spent) else {
+                return .Err(.Failed)
+            }
+            const ready = self.poller.Wait(left) else {
+                return .Err(.Failed)
+            }
+            if ready.TimedOut return .Err(.TimedOut)
+            self.fill() else error {
+                return .Err(error)
+            }
+        }
+        .Err(.Failed)
+    }
+
+    // Handles the whole packets read so far, stopping at the reply to
+    // `wanted` and returning its arguments.
+    fn handlePending(&self, wanted u32) Result<Option<own tagReader>, Error> {
+        while true {
+            const next = self.nextPacket() else error {
+                return .Err(error)
+            }
+            match next {
+                Some(found): {
+                    const answer = self.dispatch($found, wanted) else error {
+                        return .Err(error)
+                    }
+                    match answer {
+                        Some(args): {
+                            return .Ok(.Some(args))
+                        }
+                        None: {}
+                    }
+                }
+                None: {
+                    break
+                }
+            }
+        }
+        .Ok(.None)
+    }
+
+    fn fill(&self) Result<void, Error> {
+        const read = linux.ReadSome(self.descriptor, 65536) else error {
+            if linux.NothingYet(error) return .Ok
+            return .Err(.Failed)
+        }
+        const size = read.Len() else {
+            return .Err(.Broken)
+        }
+        if size == 0 return .Err(.Closed)
+        const joined = joinBytes(self.pending, read) else error {
+            return .Err(error)
+        }
+        self.pending = joined
+        .Ok
+    }
+
+    // Takes one whole packet off the bytes read so far: its channel and
+    // its payload.
+    fn nextPacket(&self) Result<Option<own packet>, Error> {
+        const have = self.pending.Len() else {
+            return .Err(.Broken)
+        }
+        if have < 20 return .Ok(.None)
+        const copied = self.pending.Copy() else {
+            return .Err(.Broken)
+        }
+        var header = argsOf($copied, 0)
+        const length = header.big32() else error {
+            return .Err(error)
+        }
+        const channel = header.big32() else error {
+            return .Err(error)
+        }
+        if have - 20 < length return .Ok(.None)
+        const payload = self.pending.Slice(20, 20 + length) else {
+            return .Err(.Broken)
+        }
+        const rest = self.pending.Slice(20 + length, have) else {
+            return .Err(.Broken)
+        }
+        self.pending = rest
+        .Ok(.Some(own packet { channel = narrow(channel) payload = payload }))
+    }
+
+    // Handles a packet: returns the arguments when it is the reply to
+    // `wanted`, and keeps it as an event otherwise.
+    fn dispatch(
+        &self,
+        $arrived own packet,
+        wanted u32
+    ) Result<Option<own tagReader>, Error> {
+        const packet {
+            channel as packetChannel
+            payload as payload
+        } = arrived
+        if packetChannel != controlChannel() return .Ok(.None)
+        var args = argsOf($payload, 0)
+        const command = args.u32() else error {
+            return .Err(error)
+        }
+        const tag = args.u32() else error {
+            return .Err(error)
+        }
+        if command == 2 && tag == wanted return .Ok(.Some(args))
+        if command == 0 && tag == wanted {
+            const code = args.u32() else {
+                self.Problem = 0
+                return .Err(.Refused)
+            }
+            self.Problem = code
+            return .Err(.Refused)
+        }
+        const channel = args.u32() else {
+            return .Ok(.None)
+        }
+        if command == 61 {
+            const wantedBytes = args.u32() else error {
+                return .Err(error)
+            }
+            const asked = u64.From(wantedBytes)
+            self.events.Enqueue(eventOf(.Request, channel, asked))
+            return .Ok(.None)
+        }
+        if command == 62 {
+            self.events.Enqueue(eventOf(.Overflow, channel, 0))
+            return .Ok(.None)
+        }
+        if command == 63 {
+            self.events.Enqueue(eventOf(.Underflow, channel, 0))
+            return .Ok(.None)
+        }
+        if command == 64 {
+            self.events.Enqueue(eventOf(.Killed, channel, 0))
+        }
+        .Ok(.None)
+    }
+
+    // Reads what the server sent without waiting and returns the events
+    // so far, in order.
+    fn Poll(&self) Result<own collections.Queue<Event>, Error> {
+        while true {
+            const handled = self.handlePending(noIndex()) else error {
+                return .Err(error)
+            }
+            discard handled
+            const ready = self.poller.Wait(0) else {
+                return .Err(.Failed)
+            }
+            if ready.TimedOut break
+            self.fill() else error {
+                return .Err(error)
+            }
+        }
+        var out = collections.NewQueue<Event>()
+        while true {
+            match self.events.Dequeue() {
+                Some(event): out.Enqueue(event)
+                None: {
+                    break
+                }
+            }
+        }
+        .Ok(out)
+    }
+
+    // The descriptor to watch with a poller, to call `Poll` when the
+    // server sent something.
+    fn Descriptor(self) i32 {
+        self.descriptor
+    }
+
+    // Opens a stream that plays to the default sink, aiming at
+    // `latency` bytes of buffered samples. The first `Request` event of
+    // the stream says how much the server wants right away.
+    fn Play(&self, spec Spec, name String, latency u32) Result<Stream, Error> {
+        var tags = self.begin(3)
+        tags.spec(spec)
+        tags.channelMap(spec.Channels)
+        tags.u32(noIndex())
+        tags.null()
+        tags.u32(noIndex())
+        tags.flag(false)
+        tags.u32(latency)
+        tags.u32(noIndex())
+        tags.u32(noIndex())
+        tags.u32(0)
+        tags.volume(spec.Channels, 65536)
+        if self.Version >= 12 {
+            var flag u32 = 0
+            while flag < 7 {
+                tags.flag(false)
+                flag += 1
+            }
+        }
+        tags.flag(false)
+        tags.flag(true)
+        tags.properties([propertyOf("media.name", name)])
+        if self.Version >= 14 {
+            tags.flag(false)
+            tags.flag(false)
+        }
+        if self.Version >= 15 {
+            tags.flag(false)
+            tags.flag(false)
+            tags.flag(false)
+        }
+        if self.Version >= 17 {
+            tags.flag(false)
+        }
+        if self.Version >= 18 {
+            tags.flag(false)
+        }
+        if self.Version >= 21 {
+            tags.u8(0)
+        }
+        const replied = self.call($tags) else error {
+            return .Err(error)
+        }
+        var reply = replied
+        const channel = reply.u32() else error {
+            return .Err(error)
+        }
+        const index = reply.u32() else error {
+            return .Err(error)
+        }
+        const missing = reply.u32() else error {
+            return .Err(error)
+        }
+        self.events.Enqueue(eventOf(.Request, channel, u64.From(missing)))
+        .Ok(Stream { Channel = channel Index = index })
+    }
+
+    // Hands samples to a stream. Write no more than its `Request` events
+    // asked for, or the server drops what does not fit.
+    fn Write(&self, stream Stream, samples bytes.Bytes) Result<void, Error> {
+        self.send(stream.Channel, samples)
+    }
+
+    // Ends a stream; samples not played yet are dropped.
+    fn Stop(&self, stream Stream) Result<void, Error> {
+        var tags = self.begin(4)
+        tags.u32(stream.Channel)
+        const reply = self.call($tags) else error {
+            return .Err(error)
+        }
+        discard reply
+        .Ok
+    }
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+}
+
+struct packet {
+    channel u32
+    payload own bytes.Bytes
+}
+
+fn joinBytes(
+    head bytes.Bytes,
+    tail bytes.Bytes
+) Result<own bytes.Bytes, Error> {
+    const headSize = head.Len() else {
+        return .Err(.Broken)
+    }
+    const tailSize = tail.Len() else {
+        return .Err(.Broken)
+    }
+    const sized = bytes.NewBuilder(headSize + tailSize) else {
+        return .Err(.Broken)
+    }
+    var out = sized
+    out.Write(head) else {
+        return .Err(.Broken)
+    }
+    out.Write(tail) else {
+        return .Err(.Broken)
+    }
+    const made = out.Finish() else {
+        return .Err(.Broken)
+    }
+    .Ok(made)
+}
+
+fn writeFailure(error linux.Error) Error {
+    match error {
+        Other(code): {
+            if code == 32 || code == 104 return .Closed
+            return .Failed
+        }
+        _: .Failed
+    }
+}
+
+fn writeAll(descriptor i32, data bytes.Bytes) Result<void, Error> {
+    const size = data.Len() else {
+        return .Err(.Broken)
+    }
+    var at u64 = 0
+    while at < size {
+        const left = data.Slice(at, size) else {
+            return .Err(.Broken)
+        }
+        const written = linux.WriteSome(descriptor, left) else error {
+            if linux.NothingYet(error) continue
+            return .Err(writeFailure(error))
+        }
+        at += written
+    }
+    .Ok
+}
+
+// Connects to the session's sound server as the named application.
+fn Connect(name String) Result<own Client, Error> {
+    ConnectTo(SessionSocket(), name, 2000)
+}
+
+// Connects to the sound server on a socket as the named application.
+// Requests wait at most the given milliseconds for their reply.
+fn ConnectTo(
+    path String,
+    name String,
+    milliseconds u64
+) Result<own Client, Error> {
+    const descriptor = linux.ConnectLocal(path, milliseconds) else {
+        return .Err(.Unreachable)
+    }
+    FromDescriptor(descriptor, name, milliseconds)
+}
+
+// Introduces the named application on a socket already connected to a
+// sound server. The client owns and closes the descriptor, also when
+// this fails.
+//
+// Writes to a server that went away must fail rather than end the
+// program, so this makes broken pipes fail with EPIPE for the whole
+// process, as `linux.IgnoreBrokenPipes` does.
+fn FromDescriptor(
+    descriptor i32,
+    name String,
+    milliseconds u64
+) Result<own Client, Error> {
+    discard linux.IgnoreBrokenPipes()
+    const poller = linux.NewPoller() else {
+        linux.CloseDescriptor(descriptor)
+        return .Err(.Failed)
+    }
+    var client = own Client {
+        descriptor = descriptor
+        poller = poller
+        pending = bytes.FromText("")
+        events = collections.NewQueue<Event>()
+        nextTag = 0
+        waitMilliseconds = milliseconds
+        Version = protocolVersion()
+        Problem = 0
+    }
+    client.poller.Watch(descriptor, 1) else {
+        return .Err(.Failed)
+    }
+    var auth = client.begin(8)
+    auth.u32(protocolVersion())
+    auth.arbitrary(cookie())
+    const answered = client.call($auth) else error {
+        return .Err(error)
+    }
+    var answer = answered
+    const offered = answer.u32() else error {
+        return .Err(error)
+    }
+    const server = offered & 65535
+    if server < 13 return .Err(.Unsupported)
+    if server < client.Version {
+        client.Version = server
+    }
+    var naming = client.begin(9)
+    naming.properties([propertyOf("application.name", name)])
+    const named = client.call($naming) else error {
+        return .Err(error)
+    }
+    discard named
+    .Ok(client)
+}

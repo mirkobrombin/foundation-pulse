@@ -1,0 +1,253 @@
+package pulse
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+
+fn digit(value u64) String {
+    const found = text.Slice("0123456789abcdef", value, value + 1) else {
+        return "?"
+    }
+    found
+}
+
+fn hexOf(data bytes.Bytes) String {
+    const size = data.Len() else {
+        return "broken"
+    }
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        const value = data.At(index) else {
+            return "broken"
+        }
+        out = out + digit(value >> 4) + digit(value & 15)
+        index += 1
+    }
+    out
+}
+
+fn finished(&tags tagWriter) String {
+    const made = tags.finish() else {
+        return "broken"
+    }
+    hexOf(made)
+}
+
+fn pair() linux.SocketEnds {
+    const ends = linux.SocketPair() else {
+        panic("cannot create a socket pair")
+    }
+    ends
+}
+
+// Writes a control packet carrying a command, its tag and numbers.
+fn serverSends(descriptor i32, command i32, tag i32, numbers [i32]) void {
+    var body = newTags()
+    body.u32(wire(command))
+    body.u32(wire(tag))
+    for number in numbers {
+        body.u32(wire(number))
+    }
+    const payload = body.finish() else {
+        panic("cannot build a reply")
+    }
+    const size = payload.Len() else {
+        panic("cannot size a reply")
+    }
+    var header = newTags()
+    header.big32(size)
+    header.big32(4294967295)
+    header.big32(0)
+    header.big32(0)
+    header.big32(0)
+    const head = header.finish() else {
+        panic("cannot build a header")
+    }
+    writeAll(descriptor, head) else {
+        panic("cannot write a header")
+    }
+    writeAll(descriptor, payload) else {
+        panic("cannot write a reply")
+    }
+}
+
+// Turns a test number into the word on the wire; -1 is the control
+// channel and the tag of events.
+fn wire(value i32) u32 {
+    const small = u32.From(value) else {
+        return 4294967295
+    }
+    small
+}
+
+fn drained(descriptor i32) String {
+    const read = linux.ReadSome(descriptor, 65536) else {
+        return "broken"
+    }
+    hexOf(read)
+}
+
+test "numbers, texts and flags carry their tags" {
+    var tags = newTags()
+    tags.u32(48000)
+    tags.textTag("ab")
+    tags.null()
+    tags.flag(true)
+    tags.flag(false)
+    tags.u8(7)
+    expect(finished(&tags) == "4c0000bb80746162004e3130" + "4207")
+}
+
+test "sample specs, maps and volumes match the server layout" {
+    var tags = newTags()
+    tags.spec(Spec { Rate = 48000 Channels = 2 })
+    tags.channelMap(2)
+    tags.channelMap(1)
+    tags.volume(2, 65536)
+    const wanted = "6103020000bb80" + "6d020102" + "6d0100" +
+        "7602" + "0001000000010000"
+    expect(finished(&tags) == wanted)
+}
+
+test "property lists end with a null text" {
+    var tags = newTags()
+    tags.properties([Property { Key = "k" Value = "v" }])
+    const wanted = "50" + "746b00" + "4c00000002" + "780000000276" +
+        "00" + "4e"
+    expect(finished(&tags) == wanted)
+}
+
+test "arbitrary data and times carry their length" {
+    var tags = newTags()
+    tags.arbitrary(bytes.FromText("xyz"))
+    tags.usec(4294967297)
+    const wanted = "7800000003" + "78797a" + "55" + "0000000100000001"
+    expect(finished(&tags) == wanted)
+}
+
+test "replies read their numbers in order and refuse a wrong tag" {
+    var tags = newTags()
+    tags.u32(5)
+    tags.textTag("no")
+    const made = tags.finish() else {
+        panic("cannot build")
+    }
+    var args = argsOf($made, 0)
+    const first = args.u32() else {
+        panic("missing number")
+    }
+    expect(first == 5)
+    const second = args.u32()
+    match second {
+        Ok(value): fail("a text was read as a number")
+        Err(error): {}
+    }
+}
+
+test "a client authenticates, names itself and plays on a stream" {
+    const ends = pair()
+    serverSends(ends.Second, 2, 0, [35])
+    serverSends(ends.Second, 2, 1, [9])
+    serverSends(ends.Second, 2, 2, [7, 3, 4096])
+    serverSends(ends.Second, 61, -1, [7, 1920])
+    const connected = FromDescriptor(ends.First, "test", 2000) else error {
+        fail(Describe(error))
+    }
+    var client = connected
+    expect(client.Version == 32)
+    const sent = drained(ends.Second)
+    const header = "00000114" + "ffffffff" + "000000000000000000000000"
+    expect(text.StartsWith(sent, header))
+    const opening = text.Slice(sent, 40, 70) else {
+        fail("short authentication")
+    }
+    expect(opening == "4c00000008" + "4c00000000" + "4c00000020")
+    const spec = Spec { Rate = 48000 Channels = 2 }
+    const stream = client.Play(spec, "music", 19200) else error {
+        fail(Describe(error))
+    }
+    expect(stream.Channel == 7)
+    expect(stream.Index == 3)
+    discard drained(ends.Second)
+    const polled = client.Poll() else error {
+        fail(Describe(error))
+    }
+    var events = polled
+    var asked u64 = 0
+    var count u64 = 0
+    while true {
+        match events.Dequeue() {
+            Some(event): {
+                match event.Kind {
+                    Request: {
+                        expect(event.Channel == 7)
+                        asked += event.Bytes
+                        count += 1
+                    }
+                    _: fail("unexpected event")
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    expect(count == 2)
+    expect(asked == 6016)
+    client.Write(stream, bytes.FromText("abcd")) else error {
+        fail(Describe(error))
+    }
+    const data = "00000004" + "00000007" + "000000000000000000000000" +
+        "61626364"
+    expect(drained(ends.Second) == data)
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a refused request keeps the server's error code" {
+    const ends = pair()
+    serverSends(ends.Second, 0, 0, [5])
+    const connected = FromDescriptor(ends.First, "test", 2000)
+    match connected {
+        Ok(client): fail("a refused authentication was accepted")
+        Err(error): {
+            match error {
+                Refused: {}
+                _: fail(Describe(error))
+            }
+        }
+    }
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a server that goes away ends the wait" {
+    const ends = pair()
+    linux.CloseDescriptor(ends.Second)
+    const connected = FromDescriptor(ends.First, "test", 2000)
+    match connected {
+        Ok(client): fail("a closed server was accepted")
+        Err(error): {
+            match error {
+                Closed: {}
+                _: fail(Describe(error))
+            }
+        }
+    }
+}
+
+test "an old server is refused" {
+    const ends = pair()
+    serverSends(ends.Second, 2, 0, [12])
+    const connected = FromDescriptor(ends.First, "test", 2000)
+    match connected {
+        Ok(client): fail("protocol 12 was accepted")
+        Err(error): {
+            match error {
+                Unsupported: {}
+                _: fail(Describe(error))
+            }
+        }
+    }
+    linux.CloseDescriptor(ends.Second)
+}

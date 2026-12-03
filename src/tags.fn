@@ -1,0 +1,235 @@
+package pulse
+
+import std.bytes
+
+// The largest control message this package writes.
+fn controlLimit() u64 {
+    65536
+}
+
+// Builds the arguments of a request, each tagged with its type as the
+// server expects.
+struct tagWriter {
+    out own bytes.Builder
+    failed bool
+
+    fn byte(&self, value u64) void {
+        match self.out.WriteByte(value & 255) {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn big32(&self, value u64) void {
+        self.byte(value >> 24)
+        self.byte(value >> 16)
+        self.byte(value >> 8)
+        self.byte(value)
+    }
+
+    fn raw(&self, data bytes.Bytes) void {
+        match self.out.Write(data) {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn u32(&self, value u32) void {
+        self.byte(76)
+        self.big32(u64.From(value))
+    }
+
+    fn u8(&self, value u8) void {
+        self.byte(66)
+        self.byte(u64.From(value))
+    }
+
+    fn flag(&self, value bool) void {
+        if value {
+            self.byte(49)
+            return
+        }
+        self.byte(48)
+    }
+
+    fn textTag(&self, value String) void {
+        self.byte(116)
+        self.raw(bytes.FromText(value))
+        self.byte(0)
+    }
+
+    // A text the server reads as missing.
+    fn null(&self) void {
+        self.byte(78)
+    }
+
+    fn arbitrary(&self, data bytes.Bytes) void {
+        const size = data.Len() else {
+            self.failed = true
+            return
+        }
+        self.byte(120)
+        self.big32(size)
+        self.raw(data)
+    }
+
+    fn usec(&self, value u64) void {
+        self.byte(85)
+        self.big32(value >> 32)
+        self.big32(value & 4294967295)
+    }
+
+    fn spec(&self, spec Spec) void {
+        self.byte(97)
+        self.byte(3)
+        self.byte(u64.From(spec.Channels))
+        self.big32(u64.From(spec.Rate))
+    }
+
+    // The usual positions: mono, or front left and right onward.
+    fn channelMap(&self, channels u8) void {
+        self.byte(109)
+        self.byte(u64.From(channels))
+        if channels == 1 {
+            self.byte(0)
+            return
+        }
+        var index u64 = 0
+        while index < u64.From(channels) {
+            self.byte(index + 1)
+            index += 1
+        }
+    }
+
+    fn volume(&self, channels u8, level u32) void {
+        self.byte(118)
+        self.byte(u64.From(channels))
+        var index u8 = 0
+        while index < channels {
+            self.big32(u64.From(level))
+            index += 1
+        }
+    }
+
+    // A property list with the given pairs of keys and values.
+    fn properties(&self, pairs [Property]) void {
+        self.byte(80)
+        for pair in pairs {
+            const value = bytes.FromText(pair.Value)
+            const size = value.Len() else {
+                self.failed = true
+                return
+            }
+            self.textTag(pair.Key)
+            self.u32(narrow(size + 1))
+            self.byte(120)
+            self.big32(size + 1)
+            self.raw(value)
+            self.byte(0)
+        }
+        self.null()
+    }
+
+    fn finish(&self) Result<own bytes.Bytes, Error> {
+        if self.failed return .Err(.Broken)
+        const made = self.out.Finish() else {
+            return .Err(.Broken)
+        }
+        .Ok(made)
+    }
+}
+
+// A property of a client or a stream, such as "application.name".
+struct Property {
+    // Names the property.
+    Key String
+    // Holds its value as text.
+    Value String
+}
+
+// The shape of the samples: signed 16-bit little-endian at `Rate` frames
+// a second, `Channels` interleaved.
+struct Spec {
+    // Holds the frames a second, such as 48000.
+    Rate u32
+    // Holds how many samples make a frame, such as 2 for stereo.
+    Channels u8
+}
+
+fn newTags() own tagWriter {
+    var failed = false
+    const builder = bytes.NewBuilder(controlLimit()) else {
+        failed = true
+        return own tagWriter { out = emptyBuilder() failed = true }
+    }
+    own tagWriter { out = builder failed = failed }
+}
+
+fn emptyBuilder() own bytes.Builder {
+    const builder = bytes.NewBuilder(1) else {
+        return emptyBuilder()
+    }
+    builder
+}
+
+fn narrow(value u64) u32 {
+    const small = u32.From(value) else {
+        return 4294967295
+    }
+    small
+}
+
+// Reads the tagged arguments of a reply or an event in order.
+struct tagReader {
+    data own bytes.Bytes
+    at u64
+    size u64
+
+    fn take(&self) Result<u64, Error> {
+        if self.at >= self.size return .Err(.Broken)
+        const value = self.data.At(self.at) else {
+            return .Err(.Broken)
+        }
+        self.at += 1
+        .Ok(value)
+    }
+
+    fn big32(&self) Result<u64, Error> {
+        var value u64 = 0
+        var index u64 = 0
+        while index < 4 {
+            const part = self.take() else error {
+                return .Err(error)
+            }
+            value = (value << 8) | part
+            index += 1
+        }
+        .Ok(value)
+    }
+
+    fn u32(&self) Result<u32, Error> {
+        const tag = self.take() else error {
+            return .Err(error)
+        }
+        if tag != 76 return .Err(.Broken)
+        const value = self.big32() else error {
+            return .Err(error)
+        }
+        .Ok(narrow(value))
+    }
+
+    fn left(self) u64 {
+        self.size - self.at
+    }
+}
+
+fn argsOf($data own bytes.Bytes, from u64) own tagReader {
+    const size = data.Len() else {
+        return own tagReader { data = data at = 0 size = 0 }
+    }
+    own tagReader { data = data at = from size = size }
+}
