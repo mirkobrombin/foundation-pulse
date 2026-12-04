@@ -2,7 +2,6 @@ package pulse
 
 import linux
 import std.bytes
-import std.collections
 import std.text
 
 fn digit(value u64) String {
