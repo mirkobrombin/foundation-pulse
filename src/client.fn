@@ -50,6 +50,14 @@ enum EventKind {
     Killed
 }
 
+// Samples a recording stream brought.
+struct Recorded {
+    // Names the stream, as `Stream.Channel` does.
+    Channel u32
+    // Holds the samples, interleaved as the stream's spec says.
+    Samples own bytes.Bytes
+}
+
 // Something the server said about a stream.
 struct Event {
     // Says what happened.
@@ -151,6 +159,7 @@ struct Client {
     poller own linux.Poller
     pending own bytes.Bytes
     events own collections.Queue<Event>
+    recorded own collections.Queue<own Recorded>
     nextTag u32
     waitMilliseconds u64
     // Holds the protocol version both sides speak.
@@ -305,7 +314,13 @@ struct Client {
             channel as packetChannel
             payload as payload
         } = arrived
-        if packetChannel != controlChannel() return .Ok(.None)
+        if packetChannel != controlChannel() {
+            self.recorded.Enqueue(own Recorded {
+                Channel = packetChannel
+                Samples = payload
+            })
+            return .Ok(.None)
+        }
         var args = argsOf($payload, 0)
         const command = args.u32() else error {
             return .Err(error)
@@ -341,7 +356,7 @@ struct Client {
             self.events.Enqueue(eventOf(.Underflow, channel, 0))
             return .Ok(.None)
         }
-        if command == 64 {
+        if command == 64 || command == 65 {
             self.events.Enqueue(eventOf(.Killed, channel, 0))
         }
         .Ok(.None)
@@ -390,7 +405,7 @@ struct Client {
         tags.spec(spec)
         tags.channelMap(spec.Channels)
         tags.u32(noIndex())
-        sinkTag(&tags)
+        deviceTag(&tags, "PULSE_SINK")
         tags.u32(noIndex())
         tags.flag(false)
         tags.u32(latency)
@@ -420,6 +435,59 @@ struct Client {
         .Ok(Stream { Channel = channel Index = index })
     }
 
+    // Opens a stream that records from the source `PULSE_SOURCE` names,
+    // or from the default one, in pieces of about `fragment` bytes that
+    // `TakeRecorded` hands over as they come.
+    fn Record(
+        &self,
+        spec Spec,
+        name String,
+        fragment u32
+    ) Result<Stream, Error> {
+        var tags = self.begin(5)
+        tags.spec(spec)
+        tags.channelMap(spec.Channels)
+        tags.u32(noIndex())
+        deviceTag(&tags, "PULSE_SOURCE")
+        tags.u32(noIndex())
+        tags.flag(false)
+        tags.u32(fragment)
+        olderFlags(&tags, self.Version)
+        tags.flag(false)
+        tags.flag(true)
+        tags.properties([propertyOf("media.name", name)])
+        tags.u32(noIndex())
+        recordFlags(&tags, spec.Channels, self.Version)
+        const replied = self.call($tags) else error {
+            return .Err(error)
+        }
+        var reply = replied
+        const channel = reply.u32() else error {
+            return .Err(error)
+        }
+        const index = reply.u32() else error {
+            return .Err(error)
+        }
+        .Ok(Stream { Channel = channel Index = index })
+    }
+
+    // Hands over the next piece of samples a recording stream brought,
+    // read by `Poll` or while waiting for a reply.
+    fn TakeRecorded(&self) Option<own Recorded> {
+        self.recorded.Dequeue()
+    }
+
+    // Ends a recording stream.
+    fn StopRecording(&self, stream Stream) Result<void, Error> {
+        var tags = self.begin(6)
+        tags.u32(stream.Channel)
+        const reply = self.call($tags) else error {
+            return .Err(error)
+        }
+        discard reply
+        .Ok
+    }
+
     // Hands samples to a stream. Write no more than its `Request` events
     // asked for, or the server drops what does not fit.
     fn Write(&self, stream Stream, samples bytes.Bytes) Result<void, Error> {
@@ -447,14 +515,35 @@ struct packet {
     payload own bytes.Bytes
 }
 
-// Names the sink `PULSE_SINK` asks for, or leaves it to the server.
-fn sinkTag(&tags tagWriter) void {
-    const sink = envText("PULSE_SINK")
-    if sink == "" {
+// Names the device the variable asks for, or leaves it to the server.
+fn deviceTag(&tags tagWriter, variable String) void {
+    const device = envText(variable)
+    if device == "" {
         tags.null()
         return
     }
-    tags.textTag(sink)
+    tags.textTag(device)
+}
+
+// Leaves at their defaults what protocols 14 to 22 added to recording:
+// no early requests, suspend behaviour, and from 22 no format list, a
+// full volume that is not set, not muted, not relative, no passthrough.
+fn recordFlags(&tags tagWriter, channels u8, version u32) void {
+    if version >= 14 {
+        tags.flag(false)
+    }
+    if version >= 15 {
+        tags.flag(false)
+        tags.flag(false)
+    }
+    if version < 22 return
+    tags.u8(0)
+    tags.volume(channels, 65536)
+    var flag u32 = 0
+    while flag < 5 {
+        tags.flag(false)
+        flag += 1
+    }
 }
 
 // Turns off what protocol 12 lets a stream ask for: no remapping or
@@ -586,6 +675,7 @@ fn FromDescriptor(
         poller = poller
         pending = bytes.FromText("")
         events = collections.NewQueue<Event>()
+        recorded = collections.NewQueue<own Recorded>()
         nextTag = 0
         waitMilliseconds = milliseconds
         Version = protocolVersion()

@@ -205,6 +205,61 @@ test "a client authenticates, names itself and plays on a stream" {
     linux.CloseDescriptor(ends.Second)
 }
 
+fn serverStreams(descriptor i32, channel u32, samples String) void {
+    const payload = bytes.FromText(samples)
+    var header = newTags()
+    header.big32(u64.From(len(samples)))
+    header.big32(u64.From(channel))
+    header.big32(0)
+    header.big32(0)
+    header.big32(0)
+    const head = header.finish() else {
+        panic("cannot build a header")
+    }
+    writeAll(descriptor, head) else {
+        panic("cannot write a header")
+    }
+    writeAll(descriptor, payload) else {
+        panic("cannot write samples")
+    }
+}
+
+test "a client records what a stream brings" {
+    const ends = pair()
+    serverSends(ends.Second, 2, 0, [35])
+    serverSends(ends.Second, 2, 1, [9])
+    serverSends(ends.Second, 2, 2, [9, 4])
+    serverStreams(ends.Second, 9, "wxyz")
+    const connected = FromDescriptor(ends.First, "test", 2000) else error {
+        fail(Describe(error))
+    }
+    var client = connected
+    discard drained(ends.Second)
+    const spec = Spec { Rate = 48000 Channels = 2 }
+    const stream = client.Record(spec, "microphone", 1920) else error {
+        fail(Describe(error))
+    }
+    expect(stream.Channel == 9)
+    expect(stream.Index == 4)
+    const sent = drained(ends.Second)
+    const opening = text.Slice(sent, 40, 60) else {
+        fail("short request")
+    }
+    expect(opening == "4c000000054c00000002")
+    const polled = client.Poll() else error {
+        fail(Describe(error))
+    }
+    discard polled
+    match client.TakeRecorded() {
+        Some(piece): {
+            expect(piece.Channel == 9)
+            expect(hexOf(piece.Samples) == "7778797a")
+        }
+        None: fail("no samples came")
+    }
+    linux.CloseDescriptor(ends.Second)
+}
+
 test "a refused request keeps the server's error code" {
     const ends = pair()
     serverSends(ends.Second, 0, 0, [5])
