@@ -4,5 +4,6 @@ version 0.1.0
 language 1
 fcs strict
 source src
+target linux
 test_source tests
 dependency linux ^0.1.48 registry foundation
