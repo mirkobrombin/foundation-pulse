@@ -1,7 +1,7 @@
 format foundation.lock/v1
-root pulse 0.1.0
+root pulse 0.1.1
 target linux
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
 package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge linux texts
 edge pulse linux

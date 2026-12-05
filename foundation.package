@@ -1,9 +1,9 @@
 format foundation.package/v1
 name pulse
-version 0.1.0
+version 0.1.1
 language 1
 fcs strict
 source src
 target linux
 test_source tests
-dependency linux ^0.1.48 registry foundation
+dependency linux ^0.2.3 registry foundation
